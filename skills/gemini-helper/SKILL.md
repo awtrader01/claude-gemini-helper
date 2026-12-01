@@ -109,11 +109,21 @@ most 2 fix rounds, then finish it yourself. Copy the result into the real projec
 ## Sessions and context (keep Gemini's context small)
 
 agy conversations have no memory of each other: a call without `conversation_id` starts clean, and
-every message in a conversation re-sends that conversation's whole history. So:
+every message in a conversation re-sends that conversation's whole history. Gemini's context must
+stay small at all times, so:
 
 - New task = new conversation (no `conversation_id`) and a new folder `~/gemini-work/<project>/<task>`.
-  Never reuse an old conversation for a different task, even a similar one.
+  Never reuse an old conversation for a different task, even a similar one, even a small one.
 - Reuse `conversation_id` only for fix rounds of the same task (at most 2).
+- The server enforces this: it refuses `conversation_id` once that conversation has run 3 jobs (the
+  first + 2 fixes) or its last job read 150k+ input tokens, and every `agy_result` reports
+  `context.can_continue`. When it is `false` or a continue is refused, do not argue with it: make sure
+  `STATUS.md` (or a `NOTES.md` memo) says what is done and left, and start a new conversation.
+- Keep each job small: copy in only the files it needs, never a whole project folder; split a big job
+  into stages, each its own fresh conversation; never paste big file contents into the brief (copy the
+  file in and name it).
+- Delegated jobs ignore chat memory: `~/gemini-work/GEMINI.md` tells Gemini never to read or write
+  `chat-memory.md`, so a job never pulls a personal note into its context.
 - A follow-up question about the same videos or big files is a new task too: never continue the
   conversation that watched them (a video conversation re-sends hundreds of thousands of tokens per
   message). Give the new conversation a short memo instead: `NOTES.md` (up to ~30 lines of what is

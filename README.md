@@ -15,10 +15,11 @@
 
 ---
 
-An MCP server plus a set of Claude Code skills that let Claude hand **long, mechanical, low-stakes**
-work to Gemini through the Antigravity CLI (`agy`), then review and merge the result. Claude decides
-what to delegate, writes a short brief, keeps doing the hard part meanwhile, and checks what Gemini
-made before it touches your project.
+An MCP server, a set of Claude Code skills and a task memory for Gemini that let Claude hand
+**long, mechanical, low-stakes** work to Gemini through the Antigravity CLI (`agy`), then review and
+merge the result. Claude decides what to delegate, writes a short brief, keeps doing the hard part
+meanwhile, and checks what Gemini made before it touches your project. Gemini's context is kept
+small on purpose, so its quota lasts.
 
 ```
  you ──▶ Claude Code ──── architecture, logic, bugs, review ────────────────▶ your project
@@ -26,12 +27,12 @@ made before it touches your project.
               │ agy_run(brief, workdir)          agy_result()          │ Claude reviews
               ▼                                                        │ and copies in
          MCP server ──▶ agy -p "…" ──▶ Gemini ──▶ ~/gemini-work/<task>/ ─┘
-         (warm-up, retries,          (auto-approve,     files + STATUS.md
-          keep-alive token)           sandboxed folder)
+         (context guard, warm-up,    (auto-approve,     files + STATUS.md
+          retries, keep-alive)        own folder)
 ```
 
 > Built on [agy-gemini-mcp](https://github.com/velime/agy-gemini-mcp) by **velime** (MIT). This repo
-> adds the reliability layer to the server and the delegation workflow on top; see
+> adds the context guard, the reliability layer, the task memory and the delegation workflow; see
 > [what is different](#what-is-different-from-agy-gemini-mcp).
 
 ## What gets delegated
@@ -46,14 +47,59 @@ made before it touches your project.
 
 The [`gemini-helper`](skills/gemini-helper/SKILL.md) skill is the rulebook Claude follows: when a task
 is worth delegating (long, cheap to get wrong, describable with one example), how to write the brief,
-how to keep Gemini's context small (new task = new conversation, `STATUS.md` instead of long
-history), how to review, what to do when either side runs out of quota, and a `JOURNAL.md` of every
-delegated job so you can see whether it paid off.
+how to review, what to do when either side runs out of quota, and a `JOURNAL.md` of every delegated
+job so you can see whether it paid off.
+
+## Gemini never carries a big context
+
+Every message in an agy conversation re-sends the whole history, so a long conversation burns the
+quota fast. Three layers keep it small:
+
+1. **Rules for Claude** (the skill): a new task is always a new conversation in a new folder; the
+   same conversation is reused only for 1-2 fix rounds; a big job is split into stages, each its own
+   fresh conversation; only the needed files are copied in, never a whole project.
+2. **A hard guard in the server:** `agy_run` refuses `conversation_id` once that conversation has run
+   3 jobs (first + 2 fixes) or its last job read 150k+ input tokens, and every `agy_result` reports
+   `context.can_continue`. Claude then has to start a new conversation fed by `STATUS.md`. Limits are
+   set with `AGY_MAX_CONVERSATION_JOBS` and `AGY_MAX_CONVERSATION_INPUT_TOKENS`.
+3. **Rules for Gemini** ([`gemini-work/GEMINI.md`](gemini-work/GEMINI.md), loaded into every job):
+   stay in the task folder, read only the named files, no exploring, no pasting file contents into
+   replies, ≤3-line answers, and chat memory off, so a job never pulls in a personal note.
+
+## Task memory for Gemini
+
+A fresh conversation knows nothing, so what a job needs lives in files that agy loads by itself or
+that the brief names. The installer sets this up in `~/gemini-work`:
+
+```
+~/gemini-work/                  ← git repo: agy loads GEMINI.md files up to the git root
+├── GEMINI.md                   ← rules for EVERY job (loaded automatically)
+├── JOURNAL.md                  ← one entry per delegated job: time, tokens, result
+└── my-game/
+    ├── GEMINI.md               ← project context, ≤40 lines (loaded automatically)
+    └── levels-11-20/           ← one folder per task
+        ├── level_10.json       ←   the example to copy
+        ├── STATUS.md           ←   Gemini writes it after every stage
+        └── NOTES.md            ←   memo for a fresh conversation (≤30 lines)
+```
+
+| File | Who writes it | What it gives |
+|---|---|---|
+| [`GEMINI.md`](gemini-work/GEMINI.md) | the installer | The job rules above. Briefs no longer repeat them |
+| [`<project>/GEMINI.md`](gemini-work/templates/project-GEMINI.md) | Claude, one line at a time | Conventions learned once (engine, formats, style) |
+| [`STATUS.md`](gemini-work/templates/STATUS.md) | Gemini, after each stage | A stopped job is resumed by a **new** conversation that reads it |
+| [`NOTES.md`](gemini-work/templates/NOTES.md) | Claude | What an expensive conversation found (a video, big files), so the next one does not re-read it |
+| [`JOURNAL.md`](gemini-work/templates/JOURNAL.md) | Claude, append-only | Seconds, tokens, what review found |
+
+This is memory for delegated jobs. For your own chats with Gemini (Antigravity app or `agy` in a
+terminal) use [gemini-chat-memory](https://github.com/awtrader01/gemini-chat-memory); its off switch
+is the "Chat memory is OFF here" line in this work folder's `GEMINI.md`, so the two never mix.
 
 ## What is different from agy-gemini-mcp
 
 Server ([`server/server.mjs`](server/server.mjs)):
 
+- **Context guard** (above).
 - **TLS warm-up before every job.** On a slow proxy or VPN the first connection after a long idle
   often times out. agy then does not retry its token refresh: it falls back to a browser sign-in,
   opens a Google tab and fails after 60 s. The server first opens one TLS handshake to
@@ -74,8 +120,7 @@ Workflow:
   journal (instead of the upstream `gemini-code` skill).
 - **On/off switch:** `/gemini-off` and `/gemini-on` skills plus a `PreToolUse` hook that blocks
   `agy_run` while `~/.claude/gemini-helper.off` exists, so "off" holds even if the model forgets.
-- [`gemini-work/GEMINI.md`](gemini-work/GEMINI.md): rules agy loads for every job (stay in the task
-  folder, no exploring, stages, short replies), so briefs stay short.
+- **Task memory** and a **one-step installer**.
 
 For images (`gemini-image-loop`), the live step viewer and the Gemini arena, use the upstream repo.
 
@@ -84,37 +129,45 @@ For images (`gemini-image-loop`), the live step viewer and the Gemini arena, use
 **1. Antigravity CLI.** Install it from [antigravity.google](https://antigravity.google/), run `agy`
 once in a terminal and sign in with a Google account that has Google AI Pro.
 
-**2. The server.**
+**2. Everything else, in one step** (needs Node.js 18+ and git):
 
 ```bash
 git clone https://github.com/awtrader01/claude-gemini-helper.git
-cd claude-gemini-helper/server
-npm install
-claude mcp add --scope user agy -- node /absolute/path/to/claude-gemini-helper/server/server.mjs
+cd claude-gemini-helper
+node install.mjs                  # or: node install.mjs --work-root /path/to/gemini-work
 ```
 
-Or add it by hand, see [`mcp.example.json`](mcp.example.json). The server name must be `agy`: the
-skills and the hook refer to `mcp__agy__agy_run`.
+The installer:
 
-**3. Gemini's work folder.** Gemini runs with auto-approve, so it gets its own folder:
+1. runs `npm install` for the server;
+2. creates the work folder with the task memory: `GEMINI.md`, `JOURNAL.md`, `git init`;
+3. copies the `gemini-helper`, `gemini-on`, `gemini-off` skills into `~/.claude/skills/`;
+4. adds the off-switch hook to `~/.claude/settings.json` (backup: `settings.json.bak`);
+5. registers the MCP server in Claude Code as `agy` (`claude mcp add --scope user`).
 
-```bash
-mkdir -p ~/gemini-work && cp ../gemini-work/GEMINI.md ~/gemini-work/
-cd ~/gemini-work && git init   # agy loads GEMINI.md up to the git root
-```
-
-Or use the installer and templates from
-[gemini-task-memory](https://github.com/awtrader01/gemini-task-memory), which also explains the
-`STATUS.md` / `NOTES.md` / `JOURNAL.md` files the skill relies on.
-
-**4. Skills.** Copy the three folders from [`skills/`](skills) into `~/.claude/skills/`.
-
-**5. The off-switch hook.** Merge [`hooks/settings.hooks.json`](hooks/settings.hooks.json) into
-`~/.claude/settings.json` (into an existing `hooks` → `PreToolUse` list if you have one). It needs
-`bash` (Git Bash on Windows).
+Running it again only adds what is missing. Files that differ from this repo's version are kept and
+listed; `--force` replaces them (with a `.bak`). `--skip-npm` and `--skip-mcp` skip those steps; if
+the `claude` command is not on `PATH`, the installer prints the `claude mcp add` line to run. The
+hook needs `bash` (Git Bash on Windows). `$CLAUDE_CONFIG_DIR` is respected.
 
 Restart Claude Code. Check: ask Claude "send `/usage` to Gemini": it costs no quota and shows that
 the whole chain works.
+
+<details>
+<summary>Manual install</summary>
+
+```bash
+cd server && npm install
+claude mcp add --scope user agy -- node /absolute/path/to/claude-gemini-helper/server/server.mjs
+mkdir -p ~/gemini-work && cp ../gemini-work/GEMINI.md ~/gemini-work/ && (cd ~/gemini-work && git init)
+cp -r ../skills/* ~/.claude/skills/
+```
+
+Then merge [`hooks/settings.hooks.json`](hooks/settings.hooks.json) into `~/.claude/settings.json`.
+The server name must be `agy`: the skills and the hook refer to `mcp__agy__agy_run`.
+See also [`mcp.example.json`](mcp.example.json).
+
+</details>
 
 ### Settings
 
@@ -122,15 +175,19 @@ the whole chain works.
 |---|---|---|
 | `AGY_PATH` | `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, `agy` elsewhere | agy binary |
 | `AGY_WORK_ROOT` | `~/gemini-work` | The only folder jobs may use as `workdir` |
+| `AGY_MAX_CONVERSATION_JOBS` | `3` | Jobs per conversation before a continue is refused |
+| `AGY_MAX_CONVERSATION_INPUT_TOKENS` | `150000` | Input tokens of the last job before a continue is refused |
 | `HTTPS_PROXY` | unset | Proxy for agy and for the warm-up handshake |
 | `AGY_AUTH_RETRY_WAIT_S` | `15,45,90` | Pauses before sign-in retries |
 | `AGY_WARMUP_WAIT_S` | `10,30,60` | Pauses between warm-up tries |
 
 ## Tools
 
-- `agy_run(prompt, workdir, conversation_id?, model?, effort?, mode?, timeout_min?)` → `job_id` at once.
-- `agy_result(job_id, wait_s?)` → state, Gemini's answer, `conversation_id`, token usage, and
-  `attempts` / `auth_retries` / `auth_kind` / `agy_error` when something went wrong.
+- `agy_run(prompt, workdir, conversation_id?, model?, effort?, mode?, timeout_min?)` → `job_id` at once,
+  or an error if the conversation is too big to continue.
+- `agy_result(job_id, wait_s?)` → state, Gemini's answer, `conversation_id`, token usage, `context`
+  (`conversation_jobs`, `last_input_tokens`, `can_continue`), and `attempts` / `auth_retries` /
+  `auth_kind` / `agy_error` when something went wrong.
 - `agy_cancel(job_id)`.
 
 Prompts over 6000 characters go through `TASK.md` (Windows command-line limit); agy's stdout goes to
@@ -145,8 +202,8 @@ a file, not a pipe, because print mode on Windows can return nothing through a p
   mistakes, not a sandbox. Keep it away from anything you care about and never copy secrets into it.
 - **Quota.** Heavy use can exhaust the daily Google limit; the server reports quota errors instead of
   retrying them.
-- Tested on Windows 11 with Claude Code in the Claude desktop app. Linux and macOS should work (agy is
-  taken from `PATH`) but are not tested.
+- Tested on Windows 11 with Claude Code in the Claude desktop app, including a live run of the context
+  guard. Linux and macOS should work (agy is taken from `PATH`) but are not tested.
 
 Not affiliated with Google or Anthropic.
 

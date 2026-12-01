@@ -77,7 +77,49 @@ function warmUp(timeoutMs = 20_000) {
   });
 }
 
+// ---- context guard: Gemini's context must stay small ----
+// Every message in an agy conversation re-sends the whole history, so a long conversation burns the
+// Google quota fast. The server refuses to continue a conversation that already used too much input or
+// already had its fix rounds; the caller must start a new one fed by STATUS.md / NOTES.md instead.
+// Stats live in a file in TMP so that several Claude sessions (each with its own server) see the same.
+const MAX_CONV_INPUT = Number(process.env.AGY_MAX_CONVERSATION_INPUT_TOKENS ?? 150_000);
+const MAX_CONV_JOBS = Number(process.env.AGY_MAX_CONVERSATION_JOBS ?? 3); // the first job + 2 fix rounds
+const CONV_FILE = path.join(TMP, "conversations.json");
+const CONV_TTL_MS = 7 * 24 * 3600_000;
+
+function loadConvs() {
+  try { return JSON.parse(fs.readFileSync(CONV_FILE, "utf8")) ?? {}; } catch { return {}; }
+}
+
+function recordConv(id, usage) {
+  const all = loadConvs();
+  const now = Date.now();
+  for (const [k, v] of Object.entries(all)) if (now - (v.updated ?? 0) > CONV_TTL_MS) delete all[k];
+  const c = all[id] ?? { jobs: 0, last_input_tokens: 0 };
+  c.jobs += 1;
+  if (Number.isFinite(usage?.input_tokens)) c.last_input_tokens = usage.input_tokens;
+  c.updated = now;
+  all[id] = c;
+  try { fs.writeFileSync(CONV_FILE, JSON.stringify(all)); } catch { /* the guard is best effort */ }
+  return c;
+}
+
+// Returns a reason to refuse continuing this conversation, or null.
+function tooBig(c) {
+  if (!c) return null;
+  if (c.jobs >= MAX_CONV_JOBS) return `it already ran ${c.jobs} jobs (limit ${MAX_CONV_JOBS}: the first job + fix rounds)`;
+  if (c.last_input_tokens >= MAX_CONV_INPUT) return `its last job read ${c.last_input_tokens} input tokens (limit ${MAX_CONV_INPUT})`;
+  return null;
+}
+
 function start({ prompt, workdir, conversation_id, model, effort, mode, timeout_min }) {
+  if (conversation_id) {
+    const why = tooBig(loadConvs()[conversation_id]);
+    if (why) throw new Error(`Refused to continue conversation ${conversation_id}: ${why}. `
+      + "Start a NEW conversation instead (call agy_run without conversation_id): make sure STATUS.md in the "
+      + "work folder says what is done and what is left (or write a NOTES.md memo of up to ~30 lines), and "
+      + "give a short brief that points to those files.");
+  }
   const cwd = inside(workdir);
   fs.mkdirSync(cwd, { recursive: true });
   let p = prompt;
@@ -169,6 +211,15 @@ function report(job) {
     // agy reports API trouble here even when the job still finished (e.g. a 5 minute stream idle timeout
     // followed by an automatic retry). Pass it through: it explains jobs that took far too long.
     if (parsed.error) res.agy_error = parsed.error;
+    if (parsed.conversation_id) {
+      // count each finished job once, even if agy_result is called again for it
+      job.conv ??= recordConv(parsed.conversation_id, parsed.usage);
+      const why = tooBig(job.conv);
+      res.context = { conversation_jobs: job.conv.jobs, last_input_tokens: job.conv.last_input_tokens,
+        can_continue: !why };
+      if (why) res.context.note = `Do not continue this conversation (${why}). The next job, fix or not, `
+        + "must be a new conversation fed by STATUS.md / NOTES.md.";
+    }
   } else res.raw_stdout = raw.slice(0, 4000);
   if (stderr) res.stderr = stderr.slice(-2000);
   if (job.spawnError) res.error = job.spawnError;
@@ -194,7 +245,7 @@ const server = new McpServer({ name: "agy", version: "0.2.0" });
 
 server.tool(
   "agy_run",
-  `Delegate a task to Gemini via Antigravity CLI (runs with auto-approve, inside ${ROOT}). Returns job_id immediately; fetch the answer with agy_result. Pass conversation_id from a previous result to continue the same session (feedback loop).`,
+  `Delegate a task to Gemini via Antigravity CLI (runs with auto-approve, inside ${ROOT}). Returns job_id immediately; fetch the answer with agy_result. A new task is always a new conversation (omit conversation_id). Pass conversation_id only for a fix round of the same task; the server refuses it after ${MAX_CONV_JOBS} jobs or ${MAX_CONV_INPUT} input tokens in that conversation.`,
   {
     prompt: z.string().describe("Full task for Gemini, including acceptance criteria."),
     workdir: z.string().describe(`Folder (relative to ${ROOT}, or absolute inside it). Created if missing.`),
