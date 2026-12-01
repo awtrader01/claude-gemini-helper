@@ -103,6 +103,10 @@ mkdir -p ~/gemini-work && cp ../gemini-work/GEMINI.md ~/gemini-work/
 cd ~/gemini-work && git init   # agy loads GEMINI.md up to the git root
 ```
 
+Or use the installer and templates from
+[gemini-task-memory](https://github.com/awtrader01/gemini-task-memory), which also explains the
+`STATUS.md` / `NOTES.md` / `JOURNAL.md` files the skill relies on.
+
 **4. Skills.** Copy the three folders from [`skills/`](skills) into `~/.claude/skills/`.
 
 **5. The off-switch hook.** Merge [`hooks/settings.hooks.json`](hooks/settings.hooks.json) into

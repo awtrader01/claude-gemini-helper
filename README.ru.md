@@ -104,6 +104,10 @@ mkdir -p ~/gemini-work && cp ../gemini-work/GEMINI.md ~/gemini-work/
 cd ~/gemini-work && git init   # agy ищет GEMINI.md до корня git
 ```
 
+Или установщик и шаблоны из
+[gemini-task-memory](https://github.com/awtrader01/gemini-task-memory) — там же описаны файлы
+`STATUS.md` / `NOTES.md` / `JOURNAL.md`, на которые опирается skill.
+
 **4. Skills.** Скопируйте три папки из [`skills/`](skills) в `~/.claude/skills/`.
 
 **5. Хук-выключатель.** Добавьте [`hooks/settings.hooks.json`](hooks/settings.hooks.json) в
