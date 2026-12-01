@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__agy__agy_run",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "command": "[ -f \"$HOME/.claude/gemini-helper.off\" ] && { echo \"Gemini helper is turned OFF by the user (/gemini-off). Do not call agy; do the whole task yourself.\" >&2; exit 2; }; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

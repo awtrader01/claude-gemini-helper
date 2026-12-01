@@ -1,0 +1,14 @@
+{
+  "name": "claude-gemini-helper",
+  "version": "0.2.0",
+  "description": "MCP server that lets Claude Code delegate routine work to Gemini via Antigravity CLI",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "main": "server.mjs",
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.24.0"
+  }
+}
