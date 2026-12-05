@@ -500,7 +500,12 @@ async function attempt(job, args) {
   try {
     out = fs.openSync(job.outPath, "w", 0o600);
     err = fs.openSync(job.errPath, "w", 0o600);
-  } catch (e) { if (out !== undefined) fs.closeSync(out); return finish(job, "error", { spawnError: String(e.message ?? e) }); }
+    // agy would create its log with the umask's mode; an existing file keeps ours
+    fs.closeSync(fs.openSync(job.logPath, "a", 0o600));
+  } catch (e) {
+    for (const fd of [out, err]) if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+    return finish(job, "error", { spawnError: String(e.message ?? e) });
+  }
   const [cmd, argv] = command(args);
   let child;
   try {
