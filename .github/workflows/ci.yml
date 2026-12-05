@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # weekly: catch new advisories in the locked dependencies
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [20, 22, 24]
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts --no-fund
+      - run: node --check server.mjs && node --check ../install.mjs
+      - run: npm test
+
+  dependencies:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-fund
+      - name: npm audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=low
+      - name: one zod version, 4.6.6 or newer
+        run: |
+          npm ls zod --all
+          node -e "const v=require('zod/package.json').version.split('.').map(Number); if (v[0]<4 || (v[0]===4 && (v[1]<6 || (v[1]===6 && v[2]<6)))) { console.error('zod '+v.join('.')+' is older than 4.6.6'); process.exit(1) }"

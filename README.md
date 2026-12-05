@@ -27,7 +27,7 @@ small on purpose, so its quota lasts.
               │ agy_run(brief, workdir)          agy_result()          │ Claude reviews
               ▼                                                        │ and copies in
          MCP server ──▶ agy -p "…" ──▶ Gemini ──▶ ~/gemini-work/<task>/ ─┘
-         (context guard, warm-up,    (auto-approve,     files + STATUS.md
+         (context guard, warm-up,    (safe mode,        files + STATUS.md
           retries, keep-alive)        own folder)
 ```
 
@@ -113,6 +113,7 @@ Server ([`server/server.mjs`](server/server.mjs)):
   sessions share the work through stamp files. Nothing runs while Gemini is switched off.
 - **Pinned agy version.** `AGY_CLI_DISABLE_AUTO_UPDATE=true` for every agy it starts.
 - **`agy_error` passthrough** explains jobs that finished but took far too long (stream stalls).
+- **Safe by default**, with limits, cleanup and secret masking: see [Security](#security).
 
 Workflow:
 
@@ -139,14 +140,15 @@ node install.mjs                  # or: node install.mjs --work-root /path/to/ge
 
 The installer:
 
-1. runs `npm install` for the server;
+1. runs `npm ci --ignore-scripts` for the server (exact locked versions, no install scripts);
 2. creates the work folder with the task memory: `GEMINI.md`, `JOURNAL.md`, `git init`;
 3. copies the `gemini-helper`, `gemini-on`, `gemini-off` skills into `~/.claude/skills/`;
 4. adds the off-switch hook to `~/.claude/settings.json` (backup: `settings.json.bak`);
 5. registers the MCP server in Claude Code as `agy` (`claude mcp add --scope user`).
 
 Running it again only adds what is missing. Files that differ from this repo's version are kept and
-listed; `--force` replaces them (with a `.bak`). `--skip-npm` and `--skip-mcp` skip those steps; if
+listed; `--force` replaces them (with a `.bak`). `--permissions sandbox|auto-approve` registers the
+server with that permission mode (default `safe`). `--skip-npm` and `--skip-mcp` skip those steps; if
 the `claude` command is not on `PATH`, the installer prints the `claude mcp add` line to run. The
 hook needs `bash` (Git Bash on Windows). `$CLAUDE_CONFIG_DIR` is respected.
 
@@ -157,7 +159,7 @@ the whole chain works.
 <summary>Manual install</summary>
 
 ```bash
-cd server && npm install
+cd server && npm ci --omit=dev --ignore-scripts
 claude mcp add --scope user agy -- node /absolute/path/to/claude-gemini-helper/server/server.mjs
 mkdir -p ~/gemini-work && cp ../gemini-work/GEMINI.md ~/gemini-work/ && (cd ~/gemini-work && git init)
 cp -r ../skills/* ~/.claude/skills/
@@ -174,32 +176,104 @@ See also [`mcp.example.json`](mcp.example.json).
 | Variable | Default | Meaning |
 |---|---|---|
 | `AGY_PATH` | `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, `agy` elsewhere | agy binary |
-| `AGY_WORK_ROOT` | `~/gemini-work` | The only folder jobs may use as `workdir` |
+| `AGY_WORK_ROOT` | `~/gemini-work` | Jobs run only in subfolders of it; the home folder or a drive root is refused |
+| `AGY_PERMISSIONS` | `safe` | `safe`, `sandbox` or `auto-approve`, see [Security](#security) |
+| `AGY_ALLOW_RULES` | unset | Extra agy allow rules, `;`-separated, e.g. `command(npm test)` |
+| `AGY_DENY_RULES` | unset | Extra agy deny rules, e.g. `read_file(/srv/data)` |
+| `AGY_WRAPPER` | unset | JSON array put in front of the agy command (an OS sandbox such as `bwrap`) |
+| `AGY_ENV_PASSTHROUGH` | unset | Variables to pass to agy although they look like secrets, `,`-separated |
 | `AGY_MAX_CONVERSATION_JOBS` | `3` | Jobs per conversation before a continue is refused |
 | `AGY_MAX_CONVERSATION_INPUT_TOKENS` | `150000` | Input tokens of the last job before a continue is refused |
+| `AGY_MAX_JOBS` | `4` | Jobs running at once in one server |
+| `AGY_MAX_PROMPT_CHARS` | `200000` | Longest prompt |
+| `AGY_MAX_RESULT_CHARS` | `50000` | Longest answer returned by `agy_result` (the rest is cut, `response_truncated`) |
+| `AGY_JOB_TTL_S` | `7200` | A finished job, its output and log are deleted this long after it ended |
+| `AGY_TMP_TTL_H` | `24` | Stray files in the state folder (crashed servers) are deleted after this |
+| `AGY_TMP_DIR` | `<tmp>/mcp-agy` (Windows), `<tmp>/mcp-agy-<uid>` | Private state folder: job output, logs, conversation stats |
 | `HTTPS_PROXY` | unset | Proxy for agy and for the warm-up handshake |
 | `AGY_AUTH_RETRY_WAIT_S` | `15,45,90` | Pauses before sign-in retries |
 | `AGY_WARMUP_WAIT_S` | `10,30,60` | Pauses between warm-up tries |
+| `AGY_WARMUP`, `AGY_KEEPALIVE` | on | `0` turns the warm-up handshake / keep-alive off |
 
 ## Tools
 
-- `agy_run(prompt, workdir, conversation_id?, model?, effort?, mode?, timeout_min?)` → `job_id` at once,
-  or an error if the conversation is too big to continue.
-- `agy_result(job_id, wait_s?)` → state, Gemini's answer, `conversation_id`, token usage, `context`
-  (`conversation_jobs`, `last_input_tokens`, `can_continue`), and `attempts` / `auth_retries` /
-  `auth_kind` / `agy_error` when something went wrong.
-- `agy_cancel(job_id)`.
+| Tool | What it does | Annotations |
+|---|---|---|
+| `agy_run(prompt, workdir, conversation_id?, model?, effort?, mode?, timeout_min?)` | Starts a job, returns `job_id` at once; refuses a conversation that is too big, a busy folder or too many jobs | writes files, talks to Gemini: `readOnly: false`, `destructive: true`, `idempotent: false`, `openWorld: true` |
+| `agy_result(job_id, wait_s?)` | State, Gemini's answer, `conversation_id`, token usage, `context` (`conversation_jobs`, `last_input_tokens`, `can_continue`), and `attempts` / `auth_retries` / `auth_kind` / `agy_error` / `permission_denied` when something went wrong | changes nothing: `readOnly: true`, `destructive: false`, `idempotent: true`, `openWorld: false` |
+| `agy_cancel(job_id)` | Kills agy and every process it started | `readOnly: false`, `destructive: true`, `idempotent: true`, `openWorld: false` |
 
-Prompts over 6000 characters go through `TASK.md` (Windows command-line limit); agy's stdout goes to
-a file, not a pipe, because print mode on Windows can return nothing through a pipe.
+The context guard counts a job once, when it ends, whether or not anyone asks for its result; while a
+continuation runs it holds a reservation, so parallel calls (also from other Claude sessions) cannot
+get past the limit, and only one job at a time runs in a conversation.
+
+Prompts over 6000 characters (or starting with `-`) go through `TASK.md` (Windows command-line limit);
+agy's stdout goes to a file, not a pipe, because print mode on Windows can return nothing through a pipe.
+
+## Security
+
+**Permission modes** (`AGY_PERMISSIONS`). agy itself decides which tool calls need approval; in print
+mode nobody can approve, so agy refuses them and ends the job. The server picks what agy may do alone:
+
+| Mode | agy flags | Gemini can | Refused (job ends, `permission_denied`) |
+|---|---|---|---|
+| `safe` (default) | `--mode accept-edits`, `toolPermission: request-review` | read and write files in its folder | shell commands, other tools that need approval |
+| `sandbox` | `toolPermission: proceed-in-sandbox`, `enableTerminalSandbox` | the above, plus shell commands inside agy's terminal sandbox (no network, workspace only) | commands that try to leave the sandbox |
+| `auto-approve` | `--dangerously-skip-permissions` | everything, commands and files anywhere included | only agy's own command denylist and the deny rules below |
+
+In every mode the server passes deny rules for credentials and agy's own config (`~/.ssh`, `~/.aws`,
+`~/.config/gcloud`, `~/.gemini/config`, `~/.claude`, `~/.claude.json`, the state folder, the server
+folder, ...) and for files that would run code or change rules later (shell profiles, `.gitconfig`,
+autostart folders, agy hooks and settings, `GEMINI.md` / `JOURNAL.md` / `.git` of the work root).
+Measured on Windows with agy 2026-11: deny rules hold, but agy's file tools can still read other files
+outside the folder when the agy setting "Non-Workspace Access" is `allow`; set it to `ask` or `deny` in
+`agy` → `/config` to close that. In `sandbox` mode on Windows the sandboxed shell could not even write
+into the job folder, so `sandbox` is mainly for Linux and macOS.
+
+**The work folder is not a sandbox.** `workdir` must be a real subfolder of `AGY_WORK_ROOT`: absolute
+paths outside it, `..`, drive-relative paths, device names, alternate data streams, names starting with
+a dot and any symlink or junction on the way are refused, the result is checked again through
+`realpath` right before agy starts. That stops mistakes and tricks in the path, not a process that is
+already running: real isolation needs the OS. On Linux and macOS you can put agy into a sandbox with
+`AGY_WRAPPER`, e.g. `["bwrap","--ro-bind","/","/","--bind","/home/me/gemini-work","/home/me/gemini-work","--bind","/home/me/.gemini","/home/me/.gemini","--dev","/dev","--proc","/proc","--"]`
+(agy needs the network, its `~/.gemini` folder and the keyring; this example is not tested). On Windows
+there is no isolation that keeps the Google login without admin setup (a separate user account needs
+its own agy sign-in; Windows Sandbox forgets it).
+
+**Prompt injection.** Text in files or web pages Gemini reads can try to steer it. Defences: `safe`
+mode (no commands), deny rules, no secrets in agy's environment, `GEMINI.md` rules that treat file
+content as data, and the skill tells Claude to treat Gemini's answer as data too. None of this is
+complete: never copy secrets or personal files into a task folder.
+
+**Secrets.** agy gets the server's environment minus variables that look like credentials
+(`*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASSWORD*`, `AWS_*`, `GITHUB_*`, ...); proxy settings, `GOOGLE_*`,
+`GEMINI_*` and system variables stay, so the Google sign-in and the proxy keep working. Known token
+shapes (Google, Anthropic, GitHub, Slack, AWS, Telegram, JWT, private keys, `user:pass@` in URLs) are
+masked in everything `agy_result` returns.
+
+**Files.** The state folder is private (`0700` on Linux/macOS; the per-user temp folder on Windows) and
+is refused if it is a link or belongs to someone else. Conversation stats are written under a lock with
+temp file + rename, so several servers can share them. `TASK.md` is replaced by rename and is refused if
+it is a link or a folder. One job runs per folder at a time.
+
+**Limits and cleanup.** Prompt, answer and parsed output sizes are capped, at most `AGY_MAX_JOBS` jobs
+run at once, timeouts and cancels kill the whole process tree (`taskkill /T` on Windows, the process
+group elsewhere), closing the server stops its jobs, and finished jobs, logs and stray files are deleted
+by TTL.
+
+**Tests.** `cd server && npm test` runs the server against a mock agy ([`test/mock-agy.mjs`](server/test/mock-agy.mjs)),
+no Gemini quota needed. GitHub Actions run them on Linux, macOS and Windows and check `npm audit`.
 
 ## Risks
 
 - **Terms of service.** Antigravity is not offered in every country. Using it from a region where it
   is not offered may violate Google's terms and get the account limited. This project does not
   provide or endorse ways around regional limits.
-- **Auto-approve.** agy runs with `--dangerously-skip-permissions`. `AGY_WORK_ROOT` is a guard against
-  mistakes, not a sandbox. Keep it away from anything you care about and never copy secrets into it.
+- **Not a sandbox.** Even in `safe` mode Gemini works with your user's rights; see [Security](#security)
+  for what is and is not covered. `auto-approve` gives it everything. Keep the work root away from
+  anything you care about and never copy secrets into it.
+- **Safe mode ends jobs that need a command.** Briefs must ask for files, not for running things;
+  `agy_result` reports `permission_denied` when that happens.
 - **Quota.** Heavy use can exhaust the daily Google limit; the server reports quota errors instead of
   retrying them.
 - Tested on Windows 11 with Claude Code in the Claude desktop app, including a live run of the context

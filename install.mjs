@@ -6,7 +6,7 @@
 //   4. the PreToolUse hook that keeps /gemini-off honest, merged into settings.json
 //   5. the MCP server registered in Claude Code as "agy" (user scope)
 //
-//   node install.mjs [--work-root PATH] [--force] [--skip-npm] [--skip-mcp]
+//   node install.mjs [--work-root PATH] [--permissions safe|sandbox|auto-approve] [--force] [--skip-npm] [--skip-mcp]
 //
 // Safe to run again: it only adds what is missing. Existing files that differ are kept unless --force
 // (then a .bak copy is saved first). Claude Code's folder is $CLAUDE_CONFIG_DIR or ~/.claude.
@@ -22,17 +22,26 @@ const flag = (name) => args.includes(name);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
-  if (a === "--work-root") { if (!args[i + 1]) die("--work-root needs a path"); i++; continue; }
-  if (!["--force", "--skip-npm", "--skip-mcp"].includes(a)) die(`unknown option ${a}\nusage: node install.mjs [--work-root PATH] [--force] [--skip-npm] [--skip-mcp]`);
+  if (a === "--work-root" || a === "--permissions") { if (!args[i + 1]) die(`${a} needs a value`); i++; continue; }
+  if (!["--force", "--skip-npm", "--skip-mcp"].includes(a)) die(`unknown option ${a}\nusage: node install.mjs [--work-root PATH] [--permissions safe|sandbox|auto-approve] [--force] [--skip-npm] [--skip-mcp]`);
 }
 const FORCE = flag("--force");
 const CFG = path.resolve(process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude"));
 const ROOT = path.resolve(opt("--work-root") ?? process.env.AGY_WORK_ROOT ?? path.join(os.homedir(), "gemini-work"));
 const SERVER = path.join(HERE, "server", "server.mjs");
 const HOOK_MATCHER = "mcp__agy__agy_run";
+const PERMISSIONS = opt("--permissions");
 const todo = [];
 
 function die(msg) { console.error(`error: ${msg}`); process.exit(1); }
+if (PERMISSIONS && !["safe", "sandbox", "auto-approve"].includes(PERMISSIONS)) die("--permissions must be safe, sandbox or auto-approve");
+// The work root is where Gemini may write: never the home folder itself, a folder holding it, or a drive root.
+{
+  const rel = path.relative(ROOT, path.resolve(os.homedir()));
+  if (path.parse(ROOT).root === ROOT || rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) die(`work root ${ROOT} is too broad: use a folder of its own`);
+}
+// Windows runs npm and claude through cmd.exe: these characters would be expanded there or break the quoting.
+if (process.platform === "win32" && /["%!^]/.test(ROOT + SERVER)) die('paths with " % ! ^ are not supported by this installer on Windows');
 const log = (msg) => console.log(msg);
 // On Windows npm and claude are .cmd shims, so they need a shell; quote arguments for it.
 const WIN = process.platform === "win32";
@@ -55,11 +64,13 @@ function place(src, dst) {
 }
 
 // 1. server dependencies
-if (flag("--skip-npm")) log("1. npm install: skipped");
+if (flag("--skip-npm")) log("1. npm ci: skipped");
 else {
-  const r = run("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], path.join(HERE, "server"));
-  if (r.status !== 0) die(`npm install failed:\n${(r.stderr || r.stdout || String(r.error)).slice(-1500)}`);
-  log("1. npm install: done");
+  // npm ci installs exactly the versions in package-lock.json, checked against their hashes; no dependency
+  // needs an install script, so none is run
+  const r = run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], path.join(HERE, "server"));
+  if (r.status !== 0) die(`npm ci failed:\n${(r.stderr || r.stdout || String(r.error)).slice(-1500)}`);
+  log("1. npm ci: done");
 }
 
 // 2. Gemini's work folder with task memory
@@ -101,7 +112,10 @@ else {
   if (fs.existsSync(settingsPath)) fs.copyFileSync(settingsPath, `${settingsPath}.bak`);
   settings.hooks.PreToolUse.push(hookEntry);
   fs.mkdirSync(CFG, { recursive: true });
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+  // temp file + rename: a crash never leaves a half-written settings.json
+  const tmp = `${settingsPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n");
+  fs.renameSync(tmp, settingsPath);
   log(`4. hook: added to ${settingsPath} (backup: settings.json.bak)`);
 }
 
@@ -109,6 +123,7 @@ else {
 // the name goes before -e: -e takes several values and would swallow it
 const addArgs = ["mcp", "add", "--scope", "user", "agy"];
 if (ROOT !== path.join(os.homedir(), "gemini-work")) addArgs.push("-e", `AGY_WORK_ROOT=${ROOT}`);
+if (PERMISSIONS && PERMISSIONS !== "safe") addArgs.push("-e", `AGY_PERMISSIONS=${PERMISSIONS}`);
 addArgs.push("--", "node", SERVER);
 const manual = `claude ${addArgs.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`;
 if (flag("--skip-mcp")) { log("5. MCP server: skipped"); todo.push(`register the server: ${manual}`); }

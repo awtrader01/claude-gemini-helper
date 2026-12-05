@@ -3,9 +3,12 @@
     "agy": {
       "type": "stdio",
       "command": "node",
-      "args": ["/absolute/path/to/claude-gemini-helper/server/server.mjs"],
+      "args": [
+        "/absolute/path/to/claude-gemini-helper/server/server.mjs"
+      ],
       "env": {
-        "AGY_WORK_ROOT": "/absolute/path/to/gemini-work"
+        "AGY_WORK_ROOT": "/absolute/path/to/gemini-work",
+        "AGY_PERMISSIONS": "safe"
       }
     }
   }
